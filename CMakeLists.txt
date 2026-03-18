@@ -15,7 +15,7 @@ find_package(std_msgs REQUIRED)
 # further dependencies manually.
 # find_package(<dependency> REQUIRED)
 
-add_executable(${PROJECT_NAME} src/ads_node.cpp src/ads_interface.cpp )
+add_executable(${PROJECT_NAME} src/ads_node.cpp )
 
 target_include_directories(${PROJECT_NAME}  PRIVATE include)
 target_compile_features(${PROJECT_NAME} INTERFACE cxx_std_17)

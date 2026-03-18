@@ -5,8 +5,29 @@
 #include "../lib/ADS/AdsLib/standalone/AdsDef.h"
 #include "../lib/ADS/AdsLib/AdsLib.h"
 #include "../lib/ADS/AdsLib/AdsVariable.h"
-#include "ads_callback.h"
+#include "../lib/ADS/AdsLib/AdsNotificationOOI.h"
 #include <iostream>
+#include <chrono>
+#include <pthread.h>
+#include <vector>
+#include <mutex>
+
+inline uint64_t get_current_time_nanoseconds() {
+    auto now = std::chrono::system_clock::now();
+    auto duration = now.time_since_epoch();
+    auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(duration);
+    return static_cast<uint64_t>(nanoseconds.count());
+}
+
+template <typename T>
+inline T convert_notif_data_to_intent_data(const AmsAddr* pAddr, const AdsNotificationHeader* pNotification, uint32_t hUser){
+    T data{};
+    std::memcpy(&data, pNotification + 1, std::min<size_t>(sizeof(data), pNotification->cbSampleSize));
+    return data;  
+}
+
+
+struct NotifVariableBase;
 
 class ADS_NODE{
     public:
@@ -20,38 +41,172 @@ class ADS_NODE{
         int       ams_port;
         char*     remote_ip;
 
-        bool init();
-        bool is_init();
-        void close();
-        
+        bool  init();
+        bool  is_init();
+        void  close();
+        bool  read_state();
+        void  regis_all_notification();
+        void  start_auto_regis();
+        static void* loop_check_presence(void* context);
+
         template <typename T>
         bool write_variables(char* var, T val);
 
         template <typename T>
         T read_variables(char* var);
 
-        void start_auto_reconnect_handler();
-        void stop_auto_reconnect_handler();
-
-
         template <typename T>
-        void add_variables_notification(
-            char* var,
-            callback cb
-        );
+        void add_variables_notification(char* var, PAdsNotificationFuncExConst _cb);
+        std::vector<NotifVariableBase*> notif_vars;
     
     private:
-        AdsDevice*    route  = nullptr;
+        AdsDevice* route                           = nullptr;
+        pthread_t  auto_regis_notification_thread;
+        std::mutex auto_regis_mtx;
 
+        std::vector<AdsNotification> notif_handlers;
+};
+
+struct NotifVariableBase {
+    char* name;
+    PAdsNotificationFuncExConst cb;
+    virtual void registerNotification(ADS_NODE* node) = 0;
+    bool is_init = false;
 };
 
 template <typename T>
+struct NotifVariableImpl : public NotifVariableBase {
+    NotifVariableImpl(char* _name, PAdsNotificationFuncExConst _cb){
+        this->name = _name;
+        this->cb   = _cb;
+    }
+
+    void registerNotification(ADS_NODE* node) override {
+        node->add_variables_notification<T>(name, cb);
+        if(!(this->is_init)){
+            node->notif_vars.push_back(this);
+            this->is_init = true;
+        }
+    }
+};
+
+bool ADS_NODE::init(){
+    try{
+        this->notif_handlers.clear();
+        this->route = new AdsDevice{this->remote_ip, this->ams_id, this->ams_port};
+    }
+    catch (const AdsException& e){
+        std::cerr << e.what() << "\n";
+    }
+
+    return true;
+}
+
+bool ADS_NODE::is_init(){
+    if(this->route == nullptr){
+        return false;
+    }
+    return true;
+}
+
+void ADS_NODE::close(){
+    if(!this->is_init()){
+        return;
+    }
+
+    this->notif_handlers.clear();
+    delete this->route;
+}
+
+bool ADS_NODE::read_state(){
+    try{
+        auto state = this->route->GetState();
+        if((uint16_t)state.ads == 5) return true;
+    }
+    catch (const AdsException& e){
+        std::cerr << e.what() << "\n";
+        return false;
+    }
+    return false;
+}
+
+void ADS_NODE::regis_all_notification(){
+    for (auto& v : notif_vars) {
+        std::cout << "register variable : " << v->name << "\n";
+        v->registerNotification(this);
+    } 
+}
+
+void ADS_NODE::start_auto_regis(){
+    this->notif_handlers.clear();
+    pthread_create(&this->auto_regis_notification_thread, NULL, &ADS_NODE::loop_check_presence, this);
+}
+
+void* ADS_NODE::loop_check_presence(void* context){
+    if( ((ADS_NODE*)context)->auto_regis_mtx.try_lock() ){
+
+        std::cout << "check presence start\n";
+        while(1){
+            if(((ADS_NODE*)context)->read_state()){
+                ((ADS_NODE*)context)->regis_all_notification();
+                break;
+            }
+            usleep(100000);
+        }
+        std::cout << "check presence end\n";
+
+        ((ADS_NODE*)context)->auto_regis_mtx.unlock();
+    }
+
+    return nullptr;
+}
+
+template <typename T>
 T ADS_NODE::read_variables(char* var){
-    // if (!this->is_init()){
-    //     return;
-    // }
-    AdsVariable<T> ads_var{ *this->route, var };
-    return (T)ads_var;
+    if (!this->is_init()){
+        return (T)NULL;
+    }
+
+    try{
+        AdsVariable<T> ads_var{ *this->route, var };
+        return (T)ads_var;
+    }
+    catch(const AdsException& e){
+        std::cerr << e.what() << "\n";
+        this->start_auto_regis();
+    }
+    
+    return (T)NULL;
+}
+
+template <typename T>
+bool ADS_NODE::write_variables(char* var, T val){
+    if (!this->is_init()){
+        return false;
+    }
+
+    try{
+        AdsVariable<T> ads_var{ *this->route, var };
+        ads_var = val;
+    }
+    catch(const AdsException& e){
+        std::cerr << e.what() << "\n";
+        this->start_auto_regis();
+    }    
+
+    return true;
+}
+
+template <typename T>
+void ADS_NODE::add_variables_notification(char* var, PAdsNotificationFuncExConst _cb){
+    std::cout << "add variable notification : " << var << "\n";
+    try{
+        const AdsNotificationAttrib attrib = {sizeof(T), ADSTRANS_SERVERONCHA, 0, { 100 }};
+        this->notif_handlers.push_back( AdsNotification{*this->route, var, attrib, _cb, 0x00 } );
+    }
+    catch(const AdsException& e){
+        std::cerr << e.what() << "\n";
+    }
 }
 
 #endif
