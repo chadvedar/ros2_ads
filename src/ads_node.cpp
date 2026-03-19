@@ -45,4 +45,6 @@ int main(){
         ads.write_variables<int>("MAIN.nTestState", cnt++);
         std::cin >> key;
     }
+
+    ads.close();
 }

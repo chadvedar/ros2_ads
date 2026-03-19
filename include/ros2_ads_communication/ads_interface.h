@@ -65,6 +65,8 @@ class ADS_NODE{
         std::mutex auto_regis_mtx;
 
         std::vector<AdsNotification> notif_handlers;
+        bool is_thread_started = false;
+        bool is_thread_stop    = true;
 };
 
 struct NotifVariableBase {
@@ -114,6 +116,16 @@ void ADS_NODE::close(){
         return;
     }
 
+    std::cout << "close request\n";
+
+    this->is_thread_stop = true;
+    std::cout << "thread start : " << is_thread_started << '\n';
+    if(this->is_thread_started){
+        pthread_join(this->auto_regis_notification_thread, NULL);
+        this->is_thread_started = false;
+        std::cout << "stop thread\n";
+    }
+
     this->notif_handlers.clear();
     delete this->route;
 }
@@ -139,14 +151,24 @@ void ADS_NODE::regis_all_notification(){
 
 void ADS_NODE::start_auto_regis(){
     this->notif_handlers.clear();
-    pthread_create(&this->auto_regis_notification_thread, NULL, &ADS_NODE::loop_check_presence, this);
+
+    this->is_thread_stop = false;
+    int ret = pthread_create(&this->auto_regis_notification_thread, NULL, &ADS_NODE::loop_check_presence, this);
+
+    if(ret != 0){
+        this->is_thread_started = false;
+        this->is_thread_stop = true;
+    }
+    else{
+        this->is_thread_started = true;
+    }
 }
 
 void* ADS_NODE::loop_check_presence(void* context){
     if( ((ADS_NODE*)context)->auto_regis_mtx.try_lock() ){
 
         std::cout << "check presence start\n";
-        while(1){
+        while(!(((ADS_NODE*)context)->is_thread_stop)){
             if(((ADS_NODE*)context)->read_state()){
                 ((ADS_NODE*)context)->regis_all_notification();
                 break;
@@ -156,8 +178,8 @@ void* ADS_NODE::loop_check_presence(void* context){
         std::cout << "check presence end\n";
 
         ((ADS_NODE*)context)->auto_regis_mtx.unlock();
+        ((ADS_NODE*)context)->is_thread_started = false;
     }
-
     return nullptr;
 }
 
